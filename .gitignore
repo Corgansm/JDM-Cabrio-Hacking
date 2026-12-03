@@ -13,3 +13,6 @@ dumps/
 Thumbs.db
 .vscode/
 .idea/
+
+# Disc images (keep large / non-source binaries out of git)
+*.iso

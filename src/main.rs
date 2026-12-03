@@ -1,7 +1,8 @@
-//! kw1281_logger - KWP1281 (VAG KW1281) measuring-block logger (Rust port).
+//! kw1281_logger - KWP1281 (VAG KW1281) measuring-block logger.
 //!
-//! Drives a KKL/VAG 409.1-style K-line cable over a serial port:
-//!   - 5-baud slow init (bit-banged via the break condition)
+//! Talks to an FTDI-based K-line interface over the D2XX driver (no COM port
+//! required - works with clone HEX-USB / Ross-Tech Direct USB interfaces):
+//!   - 5-baud slow init (bit-banged via the FTDI break line)
 //!   - key-byte exchange + complement handshake
 //!   - keep-alive ACK blocks
 //!   - cyclic measuring-group polling (block title 0x29 -> 0xE7)
@@ -10,13 +11,12 @@
 //!
 //! Target: 1996 VW Cabrio ADY / Simos (OBD-I K-line). Read-only.
 
-use std::io::{ErrorKind, Read, Write};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
-use serialport::{ClearBuffer, SerialPort};
+use libftd2xx::{list_devices, BitsPerWord, Ftdi, FtdiCommon, FtStatus, Parity, StopBits};
 
 // ---- block titles -----------------------------------------------------------
 const T_ACK: u8 = 0x09;
@@ -24,6 +24,10 @@ const T_END: u8 = 0x06;
 const T_GROUP: u8 = 0x29;
 const T_E7: u8 = 0xE7;
 const T_ASCII: u8 = 0xF6;
+
+fn ft(e: FtStatus) -> anyhow::Error {
+    anyhow!("ftdi error: {:?}", e)
+}
 
 // ---- measurement decode -----------------------------------------------------
 enum Val {
@@ -40,7 +44,6 @@ struct Measurement {
 }
 
 fn fmt_num(x: f64) -> String {
-    // round to 3 dp, trim trailing zeros
     let s = format!("{:.3}", x);
     let s = s.trim_end_matches('0').trim_end_matches('.');
     s.to_string()
@@ -145,7 +148,7 @@ fn decode(id: u8, ab: u8, bb: u8) -> Measurement {
 
 // ---- protocol ---------------------------------------------------------------
 struct Kw1281 {
-    port: Box<dyn SerialPort>,
+    dev: Ftdi,
     echo: bool,
     byte_timeout: Duration,
     counter: u8,
@@ -153,9 +156,9 @@ struct Kw1281 {
 }
 
 impl Kw1281 {
-    fn new(port: Box<dyn SerialPort>, echo: bool) -> Self {
+    fn new(dev: Ftdi, echo: bool) -> Self {
         Kw1281 {
-            port,
+            dev,
             echo,
             byte_timeout: Duration::from_millis(600),
             counter: 0,
@@ -163,18 +166,27 @@ impl Kw1281 {
         }
     }
 
+    fn set_read_timeout(&mut self, t: Duration) -> Result<()> {
+        self.dev
+            .set_timeouts(t, Duration::from_millis(1000))
+            .map_err(ft)
+    }
+
     fn read_byte(&mut self) -> Result<u8> {
-        self.port.set_timeout(self.byte_timeout)?;
         let mut b = [0u8; 1];
-        self.port
-            .read_exact(&mut b)
-            .map_err(|e| anyhow!("read timeout/error: {}", e))?;
-        Ok(b[0])
+        let n = self.dev.read(&mut b).map_err(ft)?;
+        if n == 1 {
+            Ok(b[0])
+        } else {
+            bail!("read timeout");
+        }
     }
 
     fn write_byte(&mut self, byte: u8) -> Result<()> {
-        self.port.write_all(&[byte])?;
-        self.port.flush()?;
+        let n = self.dev.write(&[byte]).map_err(ft)?;
+        if n != 1 {
+            bail!("short write ({} of 1)", n);
+        }
         if self.echo {
             let _ = self.read_byte()?; // discard cable TX echo
         }
@@ -194,43 +206,43 @@ impl Kw1281 {
         frame.extend(bits);
         frame.push(1u8); // stop bit
 
-        self.port.clear_break()?;
+        self.dev.set_break_off().map_err(ft)?;
         sleep(bit_time);
         for bit in frame {
             if bit == 0 {
-                self.port.set_break()?; // break = logic 0
+                self.dev.set_break_on().map_err(ft)?; // break = logic 0
             } else {
-                self.port.clear_break()?;
+                self.dev.set_break_off().map_err(ft)?;
             }
             sleep(bit_time);
         }
-        self.port.clear_break()?;
-        self.port.clear(ClearBuffer::Input)?;
+        self.dev.set_break_off().map_err(ft)?;
+        self.dev.purge_rx().map_err(ft)?;
         Ok(())
     }
 
     fn read_keybytes(&mut self, address: u8, parity_odd: bool, baud: u32) -> Result<()> {
         self.slow_init(address, parity_odd)?;
-        self.port.set_baud_rate(baud)?;
-        self.port.set_timeout(Duration::from_millis(1500))?;
+        self.dev.set_baud_rate(baud).map_err(ft)?;
+        self.dev
+            .set_data_characteristics(BitsPerWord::Bits8, StopBits::Bits1, Parity::No)
+            .map_err(ft)?;
+        self.set_read_timeout(Duration::from_millis(250))?;
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut sync = false;
         while Instant::now() < deadline {
             let mut bb = [0u8; 1];
-            match self.port.read(&mut bb) {
-                Ok(1) if bb[0] == 0x55 => {
-                    sync = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(ref e) if e.kind() == ErrorKind::TimedOut => {}
-                Err(e) => return Err(e.into()),
+            let n = self.dev.read(&mut bb).map_err(ft)?;
+            if n == 1 && bb[0] == 0x55 {
+                sync = true;
+                break;
             }
         }
         if !sync {
-            bail!("no 0x55 sync after slow init (try other --baud / --init-parity / --echo)");
+            bail!("no 0x55 sync after slow init (ECU not responding - check cable on car, key on; or try --baud 10400 / --init-parity none / --echo)");
         }
+        self.set_read_timeout(self.byte_timeout)?;
         let kb1 = self.read_byte()?;
         let kb2 = self.read_byte()?;
         self.key_bytes = (kb1, kb2);
@@ -339,11 +351,8 @@ impl Kw1281 {
 
 // ---- CLI --------------------------------------------------------------------
 #[derive(Parser)]
-#[command(about = "KWP1281 measuring-block logger")]
+#[command(about = "KWP1281 measuring-block logger (FTDI D2XX)")]
 struct Args {
-    /// Serial port (e.g. COM3)
-    #[arg(short, long)]
-    port: Option<String>,
     /// Comms baud after init (try 9600, then 10400)
     #[arg(short, long, default_value_t = 9600)]
     baud: u32,
@@ -365,7 +374,7 @@ struct Args {
     /// Extra seconds between poll cycles
     #[arg(long, default_value_t = 0.0)]
     interval: f64,
-    /// List serial ports and exit
+    /// List FTDI devices and exit
     #[arg(long)]
     list_ports: bool,
     /// Verbose (debug) logging
@@ -394,16 +403,18 @@ fn main() -> Result<()> {
         .init();
 
     if args.list_ports {
-        for p in serialport::available_ports().unwrap_or_default() {
-            println!("{:12} {:?}", p.port_name, p.port_type);
+        let devices = list_devices().map_err(ft)?;
+        if devices.is_empty() {
+            println!("No FTDI (D2XX) devices found.");
+        } else {
+            println!("Found {} FTDI device(s):", devices.len());
+            for (i, d) in devices.iter().enumerate() {
+                println!("  [{}] {:?}", i, d);
+            }
         }
         return Ok(());
     }
 
-    let port_name = args
-        .port
-        .clone()
-        .ok_or_else(|| anyhow!("no --port. Use --list-ports to find it."))?;
     let address = parse_u8(&args.address).context("bad --address")?;
     let parity_odd = args.init_parity == "odd";
     let groups: Vec<u8> = args
@@ -414,12 +425,11 @@ fn main() -> Result<()> {
         .collect::<Result<_>>()
         .context("bad --groups")?;
 
-    let port = serialport::new(&port_name, args.baud)
-        .timeout(Duration::from_millis(1000))
-        .open()
-        .with_context(|| format!("open {} failed", port_name))?;
+    let dev = Ftdi::new()
+        .map_err(ft)
+        .context("open FTDI device (cable connected? not held open by other software?)")?;
 
-    let mut ecu = Kw1281::new(port, args.echo);
+    let mut ecu = Kw1281::new(dev, args.echo);
     ecu.connect(address, parity_odd, args.baud)
         .context("connect failed")?;
 

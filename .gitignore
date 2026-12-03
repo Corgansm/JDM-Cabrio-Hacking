@@ -16,3 +16,12 @@ Thumbs.db
 
 # Disc images (keep large / non-source binaries out of git)
 *.iso
+
+# Vendor installers / executables (never commit third-party binaries)
+*.exe
+*.msi
+
+# USB captures
+captures/
+*.pcap
+*.pcapng

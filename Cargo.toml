@@ -2,6 +2,7 @@
 name = "kw1281_logger"
 version = "0.1.0"
 edition = "2021"
+default-run = "kw1281_logger"
 
 [dependencies]
 libftd2xx = { version = "0.33.1", features = ["static"] }

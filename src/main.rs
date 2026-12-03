@@ -227,20 +227,28 @@ impl Kw1281 {
         self.dev
             .set_data_characteristics(BitsPerWord::Bits8, StopBits::Bits1, Parity::No)
             .map_err(ft)?;
-        self.set_read_timeout(Duration::from_millis(250))?;
+        self.set_read_timeout(Duration::from_millis(200))?;
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut seen: Vec<u8> = Vec::new();
         let mut sync = false;
         while Instant::now() < deadline {
             let mut bb = [0u8; 1];
             let n = self.dev.read(&mut bb).map_err(ft)?;
-            if n == 1 && bb[0] == 0x55 {
-                sync = true;
-                break;
+            if n == 1 {
+                seen.push(bb[0]);
+                if bb[0] == 0x55 {
+                    sync = true;
+                    break;
+                }
             }
         }
+        log::info!("init RX: {} byte(s) = {:02X?}", seen.len(), seen);
         if !sync {
-            bail!("no 0x55 sync after slow init (ECU not responding - check cable on car, key on; or try --baud 10400 / --init-parity none / --echo)");
+            bail!(
+                "no 0x55 sync. raw RX = {:02X?} (empty => line silent / init not reaching K-line; non-empty => ECU responding at a different baud)",
+                seen
+            );
         }
         self.set_read_timeout(self.byte_timeout)?;
         let kb1 = self.read_byte()?;

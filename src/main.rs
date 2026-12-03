@@ -223,14 +223,17 @@ impl Kw1281 {
         if self.dev.set_latency_timer(Duration::from_millis(1)).is_err() {
             self.dev.set_latency_timer(Duration::from_millis(2)).map_err(ft)?;
         }
-        self.dev.clear_dtr().map_err(ft)?;
-        self.dev.clear_rts().map_err(ft)?;
         // A previous run killed mid-session leaves the MCU in pass-through;
-        // a short break always returns it to command mode.
+        // a short break returns it to command mode.
         self.dev.set_break_on().map_err(ft)?;
         sleep(Duration::from_millis(2));
         self.dev.set_break_off().map_err(ft)?;
-        sleep(Duration::from_millis(20));
+        self.dev.clear_dtr().map_err(ft)?;
+        self.dev.clear_rts().map_err(ft)?;
+        // The capture shows the vendor host idling ~250 ms after setting
+        // DTR/RTS low before its first frame (the MCU appears to restart on
+        // those lines). Give it the same settle time.
+        sleep(Duration::from_millis(300));
         self.dev.purge_all().map_err(ft)?;
         Ok(())
     }
@@ -298,9 +301,24 @@ impl Kw1281 {
     /// MCU-driven 5-baud init + key-byte exchange; leaves the cable in
     /// transparent pass-through mode.
     fn smart_init(&mut self, address: u8) -> Result<()> {
-        match self.smart_version() {
-            Ok(v) => log::info!("smart cable: firmware reply {:02X?}", v),
-            Err(e) => bail!("smart cable not answering on the command channel: {}", e),
+        let mut last_err = None;
+        for attempt in 1..=4 {
+            match self.smart_version() {
+                Ok(v) => {
+                    log::info!("smart cable: firmware reply {:02X?}", v);
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    log::debug!("smart cable: version attempt {} failed: {}", attempt, e);
+                    last_err = Some(e);
+                    sleep(Duration::from_millis(250));
+                    let _ = self.dev.purge_all();
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            bail!("smart cable not answering on the command channel: {}", e);
         }
         log::info!("smart cable: KW1281 init to 0x{:02X}", address);
         let (cmd, data) = self.smart_command(

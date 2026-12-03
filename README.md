@@ -279,14 +279,26 @@ Results are appended to `cable_probe.log`.
 
 ## Status
 
-- [x] KWP1281 live logging (FTDI D2XX, no COM port required)
-- [x] Clone HEX-USB support (`--smart-cable`), protocol documented above
-- [x] Header + body (`0x02` / `0xF4`) group readings — Simos 4S
-- [x] Group 1–255 sweep: map every measuring block the ECU exposes (`group_sweep`)
-- [x] Fault code read (`0x07`) and deliberate clear (`0x05`)
-- [x] Memory-read primitive (`rom_probe`): ROM/EPROM/EEPROM (`0x03`), RAM (`0x01`), EEPROM (`0x19`)
-- [x] KW1281 Login (`0x2B`) unlock wired into `rom_probe` (`--login/--wsc`); `--ident` for coding/workshop
-- [ ] Flash dump — on the car: probe reads (open → dump; NAK → find the login code, then dump)
-- [ ] Map identification (locate fuel/timing tables in the dump)
+Latest session (2026-12-03, live on the car) — see `HANDOFF.md` for the full writeup:
+
+- **Reads are wide open**, no login: ROM (`0x03`), RAM (`0x01`), EEPROM (`0x19`) all answer.
+- **Dumped 8 KB** of ROM (`0x0000–0x1FFF`) cleanly with resync-and-resume (~20–30 B/s).
+  Contents: index table, a rising linearization curve, dense calibration tables, and
+  C166/C167-looking code from `0x1000`. No strings.
+- **Writes are login-gated.** RAM write (`0x02`) is refused with a structured NAK
+  (`0x0A`/`0F`) at every address and value; the Login (`0x2B`) mechanism is live (wrong
+  code → NAK). A correct login should unlock writes.
+- **Next:** finish the 64 KB window dump + an EEPROM dump, then reverse-engineer the login
+  code (and the maps) out of the firmware offline. 16-bit read-address = 64 KB window only;
+  reaching the rest of flash needs a bank-select method (unsolved).
+
+Checklist:
+
+- [x] Live logging, clone HEX-USB (`--smart-cable`), header+body groups, fault read/clear
+- [x] Memory read + stable dump (`rom_probe`, resync-and-resume); `--ident`
+- [x] Login (`0x2B`) and RAM-write test (`--login`, `--write`) wired in
+- [x] Confirmed on car: reads open, writes login-gated (8 KB stock sample captured)
+- [ ] Full 64 KB window dump + EEPROM dump
+- [ ] Offline: find login code + fuel/timing maps in the firmware; read-addr→flash mapping
+- [ ] Unlock writes (login) → per-session RAM inject + execution hijack
 - [ ] ESP32 control box integration
-```

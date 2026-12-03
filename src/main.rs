@@ -24,6 +24,7 @@
 //!
 //! Target: 1996 VW Cabrio ADY / Simos (OBD-I K-line). Read-only.
 
+use std::collections::VecDeque;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -196,6 +197,10 @@ struct Kw1281 {
     byte_timeout: Duration,
     counter: u8,
     key_bytes: (u8, u8),
+    /// Host-side receive buffer. Reads only ever ask the driver for bytes the
+    /// queue reports as present: tiny timed FT_Reads through the Ross-Tech
+    /// driver were seen to report a byte without filling the buffer.
+    rx: VecDeque<u8>,
 }
 
 impl Kw1281 {
@@ -209,7 +214,48 @@ impl Kw1281 {
             byte_timeout: Duration::from_millis(600),
             counter: 0,
             key_bytes: (0, 0),
+            rx: VecDeque::new(),
         }
+    }
+
+    // ---- buffered receive ------------------------------------------------------
+    fn rx_pump(&mut self) -> Result<()> {
+        let q = self.dev.queue_status().map_err(ft)?;
+        if q > 0 {
+            let mut buf = vec![0u8; q];
+            let n = self.dev.read(&mut buf).map_err(ft)?;
+            self.rx.extend(&buf[..n]);
+        }
+        Ok(())
+    }
+
+    /// Next received byte, or None if nothing arrives within `timeout`.
+    fn rx_byte(&mut self, timeout: Duration) -> Result<Option<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(b) = self.rx.pop_front() {
+                return Ok(Some(b));
+            }
+            self.rx_pump()?;
+            if self.rx.is_empty() {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn purge_in(&mut self) -> Result<()> {
+        self.dev.purge_rx().map_err(ft)?;
+        self.rx.clear();
+        Ok(())
+    }
+
+    fn purge_both(&mut self) -> Result<()> {
+        self.dev.purge_all().map_err(ft)?;
+        self.rx.clear();
+        Ok(())
     }
 
     // ---- smart-cable transport ------------------------------------------------
@@ -232,38 +278,33 @@ impl Kw1281 {
         // DTR/RTS low before its first frame (the MCU appears to restart on
         // those lines). Give it the same settle time.
         sleep(Duration::from_millis(300));
-        self.dev.purge_all().map_err(ft)?;
+        self.purge_both()?;
         Ok(())
     }
 
     /// Read one cable->host frame within `wait`. Returns (cmd, payload).
     fn smart_read_frame(&mut self, wait: Duration) -> Result<(u8, Vec<u8>)> {
-        self.set_read_timeout(Duration::from_millis(50))?;
         let deadline = Instant::now() + wait;
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
         let mut skipped: Vec<u8> = Vec::new();
-        let mut one = [0u8; 1];
         // sync on the 'M' header
         loop {
-            if Instant::now() >= deadline {
-                bail!("smart cable: no reply frame (skipped {:02X?})", skipped);
-            }
-            if self.dev.read(&mut one).map_err(ft)? == 1 {
-                if one[0] == SM_CABLE {
-                    break;
-                }
-                skipped.push(one[0]);
+            match self.rx_byte(left(deadline))? {
+                Some(SM_CABLE) => break,
+                Some(b) => skipped.push(b),
+                None => bail!("smart cable: no reply frame (skipped {:02X?})", skipped),
             }
         }
         let mut frame = vec![SM_CABLE];
         while frame.len() < 2 || frame.len() < frame[1] as usize {
-            if Instant::now() >= deadline {
-                bail!("smart cable: truncated frame {:02X?}", frame);
-            }
-            if self.dev.read(&mut one).map_err(ft)? == 1 {
-                frame.push(one[0]);
-                if frame.len() == 2 && frame[1] < 4 {
-                    bail!("smart cable: bad frame length {:02X?}", frame);
+            match self.rx_byte(left(deadline))? {
+                Some(b) => {
+                    frame.push(b);
+                    if frame.len() == 2 && frame[1] < 4 {
+                        bail!("smart cable: bad frame length {:02X?}", frame);
+                    }
                 }
+                None => bail!("smart cable: truncated frame {:02X?}", frame),
             }
         }
         if !skipped.is_empty() {
@@ -320,7 +361,7 @@ impl Kw1281 {
                         let _ = self.dev.set_break_off();
                     }
                     sleep(Duration::from_millis(250));
-                    let _ = self.dev.purge_all();
+                    let _ = self.purge_both();
                 }
             }
         }
@@ -358,7 +399,7 @@ impl Kw1281 {
         let _ = self.dev.set_break_on();
         sleep(Duration::from_millis(2));
         let _ = self.dev.set_break_off();
-        let _ = self.dev.purge_rx();
+        let _ = self.purge_in();
         match self.smart_command(SM_IDLE, &[], Duration::from_millis(500)) {
             Ok((SM_ACK, _)) => log::debug!("smart cable: back in command mode"),
             Ok((c, d)) => log::debug!("smart cable: idle reply 0x{:02X} {:02X?}", c, d),
@@ -373,12 +414,9 @@ impl Kw1281 {
     }
 
     fn read_byte(&mut self) -> Result<u8> {
-        let mut b = [0u8; 1];
-        let n = self.dev.read(&mut b).map_err(ft)?;
-        if n == 1 {
-            Ok(b[0])
-        } else {
-            bail!("read timeout");
+        match self.rx_byte(self.byte_timeout)? {
+            Some(b) => Ok(b),
+            None => bail!("read timeout"),
         }
     }
 
@@ -423,7 +461,7 @@ impl Kw1281 {
             sleep(bit_time);
         }
         self.dev.set_break_off().map_err(ft)?;
-        self.dev.purge_rx().map_err(ft)?;
+        self.purge_in()?;
         Ok(())
     }
 
@@ -439,11 +477,9 @@ impl Kw1281 {
         let mut seen: Vec<u8> = Vec::new();
         let mut sync = false;
         while Instant::now() < deadline {
-            let mut bb = [0u8; 1];
-            let n = self.dev.read(&mut bb).map_err(ft)?;
-            if n == 1 {
-                seen.push(bb[0]);
-                if bb[0] == 0x55 {
+            if let Some(b) = self.rx_byte(Duration::from_millis(200))? {
+                seen.push(b);
+                if b == 0x55 {
                     sync = true;
                     break;
                 }

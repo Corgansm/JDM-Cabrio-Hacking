@@ -26,7 +26,7 @@ use clap::Parser;
 
 use kw1281_logger::{
     open_device, parse_u16, parse_u8, print_devices, Kw1281, ReadOutcome, T_READ_EEPROM,
-    T_READ_EEPROM_RESP, T_READ_RAM, T_READ_RAM_RESP, T_READ_ROM, T_READ_ROM_RESP,
+    T_READ_EEPROM_RESP, T_READ_RAM, T_READ_RAM_RESP, T_READ_ROM, T_READ_ROM_RESP, T_WRITE_RAM,
 };
 
 #[derive(Parser)]
@@ -59,6 +59,11 @@ struct Args {
     /// Milliseconds to wait between reads during a dump
     #[arg(long, default_value_t = 15)]
     gap_ms: u64,
+    /// RAM-write test: write these hex bytes to --addr, then read back to see if
+    /// the write took, was ignored, or got overwritten. RAM only (volatile).
+    /// Example: --write A55AC33CDEADBEEF
+    #[arg(long)]
+    write: Option<String>,
     /// Comms baud after init (raw transport)
     #[arg(short, long, default_value_t = 9600)]
     baud: u32,
@@ -91,6 +96,32 @@ fn titles_for(kind: &str) -> Result<(u8, u8, &'static str)> {
         "ram" => Ok((T_READ_RAM, T_READ_RAM_RESP, "RAM (0x01)")),
         "eeprom" => Ok((T_READ_EEPROM, T_READ_EEPROM_RESP, "serial EEPROM (0x19)")),
         other => bail!("unknown --kind '{}': use rom, ram or eeprom", other),
+    }
+}
+
+fn parse_hex(s: &str) -> Result<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.len() % 2 != 0 {
+        bail!("hex string must have an even number of digits");
+    }
+    (0..clean.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).map_err(|e| anyhow::anyhow!(e)))
+        .collect()
+}
+
+fn hexstr(b: &[u8]) -> String {
+    if b.is_empty() {
+        "(none)".into()
+    } else {
+        b.iter().map(|x| format!("{:02X}", x)).collect::<Vec<_>>().join(" ")
+    }
+}
+
+fn read_bytes(ecu: &mut Kw1281, addr: u16, n: u8) -> Result<Vec<u8>> {
+    match ecu.read_ram(addr, n)? {
+        ReadOutcome::Data(b) => Ok(b),
+        ReadOutcome::Empty | ReadOutcome::Denied => Ok(vec![]),
     }
 }
 
@@ -148,6 +179,46 @@ fn main() -> Result<()> {
                 return Err(e).context("login failed (session may have dropped)");
             }
         }
+    }
+
+    // RAM-write test: before -> write -> read-back (twice) to tell whether the
+    // write took, was ignored, or got overwritten by the running firmware.
+    if let Some(wh) = &args.write {
+        if args.kind.to_ascii_lowercase() != "ram" {
+            ecu.disconnect();
+            bail!("--write is RAM-only for safety (volatile); refusing to write {}", kind_desc);
+        }
+        let bytes = parse_hex(wh).context("bad --write hex")?;
+        if bytes.is_empty() {
+            ecu.disconnect();
+            bail!("--write needs at least one byte");
+        }
+        let n = bytes.len() as u8;
+        println!("RAM-write test at 0x{:04X}, {} byte(s):", start, bytes.len());
+        let before = read_bytes(&mut ecu, start, n)?;
+        println!("  before : {}", hexstr(&before));
+        let ok = ecu.memory_write(T_WRITE_RAM, start, &bytes)?;
+        println!("  wrote  : {}   (ECU {})", hexstr(&bytes), if ok { "accepted" } else { "NAK'd" });
+        let after1 = read_bytes(&mut ecu, start, n)?;
+        println!("  after  : {}", hexstr(&after1));
+        std::thread::sleep(Duration::from_millis(1200));
+        let after2 = read_bytes(&mut ecu, start, n)?;
+        println!("  +1.2s  : {}", hexstr(&after2));
+        ecu.disconnect();
+
+        let verdict = if !ok {
+            "REJECTED - ECU NAK'd the write (RAM write gated or unsupported)."
+        } else if after1 == bytes && after2 == bytes {
+            "STUCK - bytes written and held static. RAM write works; location is safe scratch."
+        } else if after1 == bytes && after2 != bytes {
+            "OVERWRITTEN - write took, then the firmware rewrote it (live region)."
+        } else if after1 == before {
+            "NO EFFECT - write acknowledged but bytes did not land (unmapped/ignored)."
+        } else {
+            "PARTIAL/OTHER - compare the bytes above."
+        };
+        println!("VERDICT: {}", verdict);
+        return Ok(());
     }
 
     println!("Probing {} at 0x{:04X}, {} byte(s)...", kind_desc, start, args.count);

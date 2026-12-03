@@ -43,6 +43,9 @@ pub const T_FAULTS_READ: u8 = 0x07;
 pub const T_READ_EEPROM: u8 = 0x19; // serial EEPROM read
 pub const T_LOGIN: u8 = 0x2B; // login / unlock request
 pub const T_READ_IDENT: u8 = 0x00; // controller identification request
+pub const T_WRITE_RAM: u8 = 0x02; // RAM write (host -> ECU), acked
+pub const T_WRITE_ROM: u8 = 0x0C; // ROM/EPROM/EEPROM write (non-volatile!)
+pub const T_WRITE_EEPROM: u8 = 0x1A; // serial EEPROM write (non-volatile!)
 
 // Response titles (ECU -> host)
 pub const T_E7: u8 = 0xE7;
@@ -1001,6 +1004,22 @@ impl Kw1281 {
     /// Send a keep-alive ACK block (public wrapper for error-recovery paths).
     pub fn ack_keepalive(&mut self) -> Result<()> {
         self.ack()
+    }
+
+    /// Write `data` to memory. Block body is [count, addrHi, addrLo, data..]
+    /// under `req_title` (RAM = 0x02, ROM/EEPROM = 0x0C, serial EEPROM = 0x1A).
+    /// Returns true if the ECU did not NAK the write. RAM writes are volatile
+    /// (gone at key-off); the ROM/EEPROM titles are non-volatile — handle with
+    /// care.
+    pub fn memory_write(&mut self, req_title: u8, address: u16, data: &[u8]) -> Result<bool> {
+        let mut body = Vec::with_capacity(data.len() + 3);
+        body.push(data.len() as u8);
+        body.push((address >> 8) as u8);
+        body.push((address & 0xFF) as u8);
+        body.extend_from_slice(data);
+        self.write_block(req_title, &body)?;
+        let blocks = self.receive_blocks()?;
+        Ok(!blocks.iter().any(|(t, _)| *t == T_NAK))
     }
 
     pub fn disconnect(&mut self) {

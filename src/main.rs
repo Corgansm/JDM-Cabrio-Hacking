@@ -223,11 +223,9 @@ impl Kw1281 {
         if self.dev.set_latency_timer(Duration::from_millis(1)).is_err() {
             self.dev.set_latency_timer(Duration::from_millis(2)).map_err(ft)?;
         }
-        // A previous run killed mid-session leaves the MCU in pass-through;
-        // a short break returns it to command mode.
-        self.dev.set_break_on().map_err(ft)?;
-        sleep(Duration::from_millis(2));
-        self.dev.set_break_off().map_err(ft)?;
+        // No break here: in command mode a break upsets the MCU's replies
+        // (first live test: header byte arrived as 0x00). smart_init only
+        // sends one if the cable does not answer (left in pass-through).
         self.dev.clear_dtr().map_err(ft)?;
         self.dev.clear_rts().map_err(ft)?;
         // The capture shows the vendor host idling ~250 ms after setting
@@ -282,9 +280,11 @@ impl Kw1281 {
     fn smart_command(&mut self, cmd: u8, payload: &[u8], wait: Duration) -> Result<(u8, Vec<u8>)> {
         let f = smart_frame(cmd, payload);
         log::debug!("smart -> {:02X?}", f);
-        let n = self.dev.write(&f).map_err(ft)?;
-        if n != f.len() {
-            bail!("smart cable: short write ({} of {})", n, f.len());
+        // One byte per USB write, as the vendor host does.
+        for &b in &f {
+            if self.dev.write(&[b]).map_err(ft)? != 1 {
+                bail!("smart cable: short write in {:02X?}", f);
+            }
         }
         self.smart_read_frame(wait)
     }
@@ -312,6 +312,13 @@ impl Kw1281 {
                 Err(e) => {
                     log::debug!("smart cable: version attempt {} failed: {}", attempt, e);
                     last_err = Some(e);
+                    if attempt == 2 {
+                        // Maybe left in pass-through by a killed run: break out.
+                        log::debug!("smart cable: sending break to leave pass-through");
+                        let _ = self.dev.set_break_on();
+                        sleep(Duration::from_millis(2));
+                        let _ = self.dev.set_break_off();
+                    }
                     sleep(Duration::from_millis(250));
                     let _ = self.dev.purge_all();
                 }

@@ -1,6 +1,6 @@
 # JDM Cabrio Reversing Tool
 
-Reverse-engineering and diagnostics tooling for a **1996 VW Cabrio (ADY / Simos, OBD-I)**,
+Reverse-engineering and diagnostics tooling for a **1996 VW Cabrio (ADY / Simos 4S, OBD-I)**,
 talking to the factory ECU over an FTDI-based K-line cable.
 
 This is a personal project on an owned vehicle: reading live engine data and mapping
@@ -8,6 +8,16 @@ the ECU for custom tuning. Written in Rust.
 
 Verified on the car: ECU `037906025A` / `SIMOS 4S` / `1823`, live data over a clone
 Ross-Tech HEX-USB with no vendor software running.
+
+## Layout
+
+The KWP1281 protocol stack (transport, block layer, measuring-group decode, memory and
+fault commands) lives in a crate **library** (`src/lib.rs`). Every binary shares it:
+
+- `kw1281_logger` (`src/main.rs`) — the live logger, plus fault read/clear
+- `group_sweep` (`src/bin/group_sweep.rs`) — map every measuring group the ECU exposes
+- `rom_probe` (`src/bin/rom_probe.rs`) — test/use the KW1281 memory-read primitive
+- `cable_probe` (`src/bin/cable_probe.rs`) — black-box diagnostics for unknown K-line cables
 
 ## Hardware & driver
 
@@ -40,12 +50,10 @@ cargo build --release
 cargo test --release
 ```
 
-Binaries land in `target/release/` (`.exe` on Windows):
+Binaries land in `target/release/` (`.exe` on Windows): `kw1281_logger`, `group_sweep`,
+`rom_probe`, `cable_probe`.
 
-- `kw1281_logger` — the logger (default for `cargo run`)
-- `cable_probe` — black-box diagnostics for unknown K-line cables
-
-## Usage
+## Usage — logger
 
 Confirm the cable is visible:
 
@@ -63,6 +71,8 @@ cargo run --release -- --smart-cable -g 1,2
 cargo run --release -- -g 1,2
 ```
 
+`--groups` accepts a comma list (`1,2,3`) or a range (`1-9`).
+
 Groups confirmed on this Simos 4S:
 
 | Group | Field 1 | Field 2 | Field 3 | Field 4 |
@@ -78,15 +88,78 @@ The CSV flushes every cycle, so Ctrl+C stops it with no data loss. With `--smart
 a run stopped with Ctrl+C leaves the cable in pass-through; the next run resets it
 automatically.
 
-## Options
+## Usage — fault codes
+
+Read stored DTCs (request block `0x07`, `0xFC` responses) and exit:
+
+```
+cargo run --release -- --smart-cable --faults
+```
+
+Each code prints VCDS-style as `DDDDD - SS-SS` plus the raw `dtc`/`status` bytes. The
+no-fault padding (`FFFF`/`88`) is filtered out.
+
+Clearing is a **separate, deliberate** command (request block `0x05`, a write to the
+ECU). It only runs when passed explicitly and prints the codes before and after:
+
+```
+cargo run --release -- --smart-cable --clear-faults
+```
+
+## Usage — group_sweep
+
+Map every measuring block the ECU answers (read-only). Polls each group once over a range
+(default `1-255`), recording which return data and every field's formula id, decoded value
+and unit, to `simos4s_groups.csv`:
+
+```
+cargo run --release --bin group_sweep -- --smart-cable
+cargo run --release --bin group_sweep -- --smart-cable -g 1-50   # narrower range
+```
+
+It keeps the session alive across groups that error and stops if too many fail in a row
+(`--max-consecutive-errors`, default 12), so a desync near the end doesn't discard the map.
+
+## Usage — rom_probe
+
+Test and use the KW1281 memory-read primitive — the wire-only route to a stock backup with
+no opening and no code injection.
+
+A default run does **one** small read and reports the outcome:
+
+```
+cargo run --release --bin rom_probe -- --smart-cable --addr 0x0000
+```
+
+- **ACCEPTED** — the read is open; the bytes are hex-dumped. The dump route is real.
+- **DENIED (NAK)** — the ECU gated the read behind security access (Login `0x2B` /
+  SecurityAccess). The read primitive exists; it wants an unlock first. That's the next
+  tool to build.
+- **EMPTY** — the ECU answered but returned no bytes for that space/address.
+
+To dump once the probe succeeds (`--len` total bytes, `--count` bytes per block, binary
+`--out`, flushes as it goes so Ctrl+C keeps what was read):
+
+```
+cargo run --release --bin rom_probe -- --smart-cable --addr 0x0000 --len 65536 --out stock.bin
+```
+
+`--kind` selects the space: `rom` (ROM/EPROM/EEPROM, `0x03`→`0xFD`, default), `ram`
+(`0x01`→`0xFE`) or `eeprom` (serial, `0x19`→`0xEF`). KW1281 addresses are 16-bit, so one
+pass covers a 64 KiB window; a larger flash needs bank/segment selection (ECU-specific,
+to be worked out from the map).
+
+## Options (logger)
 
 | Flag | Default | Purpose |
 |------|---------|---------|
 | `--smart-cable` | off | drive an MCU-based cable (clone HEX-USB) via its command protocol |
 | `-b, --baud` | `9600` | comms baud after init (raw transport) |
 | `-a, --address` | `0x01` | ECU address for slow init (`0x01` = engine) |
-| `-g, --groups` | `1,2,3` | comma list of measuring groups |
+| `-g, --groups` | `1,2,3` | comma list or range of measuring groups |
 | `-o, --out` | `kw1281_log.csv` | CSV output path |
+| `--faults` | — | read stored fault codes and exit |
+| `--clear-faults` | — | clear stored fault codes (deliberate ECU write) and exit |
 | `--init-parity` | `odd` | slow-init byte format (`odd` = 7O1, `none` = 8N1), raw transport |
 | `--invert-init` | off | flip 5-baud init polarity, raw transport |
 | `--echo` | off | discard TX echo if the cable loops it back (always on with `--smart-cable`) |
@@ -150,6 +223,23 @@ KWP1281 is the VAG-proprietary K-line protocol used on OBD-I / early OBD-II VAG 
     blocks with one `MWb` per field. Formulas `0x8B`/`0x8C`/`0x93` map the value through the
     17-point table from the header. The tool caches headers per group.
 
+### Memory read / fault blocks
+
+Request / response block titles used by the fault and memory commands (from the KW1281
+block-title table; confirmed against the `gmenounos/kw1281test` reference implementation):
+
+| Operation | Request title | Request payload | Response title |
+|-----------|---------------|-----------------|----------------|
+| Fault codes read | `0x07` | — | `0xFC` (3 bytes/fault: `dtcHi dtcLo status`) |
+| Fault codes clear | `0x05` | — | `0xFC` / ACK |
+| RAM read | `0x01` | `[count, addrHi, addrLo]` | `0xFE` |
+| ROM/EPROM/EEPROM read | `0x03` | `[count, addrHi, addrLo]` | `0xFD` |
+| serial EEPROM read | `0x19` | `[count, addrHi, addrLo]` | `0xEF` |
+
+A lone **NAK (`0x0A`)** in response to a memory read means the ECU gated it behind security
+access — the primitive is present but locked. Fault DTC = `dtcHi*256 + dtcLo`; status renders
+as `(status & 0x7F)` / `(status >> 7)*10`.
+
 ## cable_probe
 
 Read-only black-box diagnostics for an unknown FTDI K-line cable (never writes the EEPROM):
@@ -168,8 +258,11 @@ Results are appended to `cable_probe.log`.
 - [x] KWP1281 live logging (FTDI D2XX, no COM port required)
 - [x] Clone HEX-USB support (`--smart-cable`), protocol documented above
 - [x] Header + body (`0x02` / `0xF4`) group readings — Simos 4S
-- [ ] Group 1–255 sweep: map every measuring block the ECU exposes
-- [ ] Fault code read (`0x07`)
-- [ ] Flash dump via C167 bootstrap loader
-- [ ] Map identification
+- [x] Group 1–255 sweep: map every measuring block the ECU exposes (`group_sweep`)
+- [x] Fault code read (`0x07`) and deliberate clear (`0x05`)
+- [x] Memory-read primitive (`rom_probe`): ROM/EPROM/EEPROM (`0x03`), RAM (`0x01`), EEPROM (`0x19`)
+- [ ] Flash dump — confirm whether `rom_probe` reads are open or security-gated on the car;
+      if gated, implement Login (`0x2B`) / SecurityAccess seed-key
+- [ ] Map identification (locate fuel/timing tables in the dump)
 - [ ] ESP32 control box integration
+```

@@ -1,156 +1,101 @@
-# Handoff — Reverse-engineering the "smart" clone cable's protocol
+# Handoff — Cabrio Simos 4S K-line reversing
 
-Status date: 2026-12-03. This note is written so a cold session (or a human) can
-pick the project up with zero prior context.
+Status date: 2026-12-03. Written so a cold session (or a human) can pick the
+project up with zero prior context.
 
 ## Objective
 
-Reverse-engineer the ECU in a **1996 VW Cabrio (ADY engine, Simos, OBD-I)** over
-its K-line, to read live measuring blocks (RPM, coolant, lambda, load, timing,
-etc.) and eventually map the ECU for custom tuning. The read side is a Rust tool,
-`kw1281_logger`, that speaks **KWP1281** (the VAG KW1281 protocol).
+Reverse-engineer the ECU in a **1996 VW Cabrio (ADY engine, Simos 4S, OBD-I)**
+over its K-line: read live data (done), map the ECU, back up the stock flash,
+and eventually run custom code for a per-session tune. The read tooling is Rust,
+speaking **KWP1281**.
 
-## Where we are (what already works)
+ECU identified on the car: `037906025A` / **SIMOS 4S** / `1823`, key bytes
+`01 8A`, ~9600 baud.
 
-- `kw1281_logger` is built and its KWP1281 stack is complete: 5-baud slow init,
-  key-byte exchange, the byte-complement block handshake, ACK keep-alive, group
-  polling (block `0x29` -> `0xE7`), and full `0xE7` formula decode to engineering
-  units. Source: `src/main.rs`. Repo: `github.com/Corgansm/JDM-Cabrio-Hacking`.
-- It talks to the cable over **FTDI D2XX** (crate `libftd2xx`, `static` feature) —
-  no COM port needed. `--list-ports` enumerates FTDI devices.
-- A full remote build/run loop is in place (see "Environment" below): edit on the
-  desktop, push to GitHub, pull+build on the laptop at the car, run over a remote
-  shell.
+## Where we are (what works now)
 
-## The blocker (why this handoff exists)
+- **Live logging works end to end.** `kw1281_logger` connects through the clone
+  Ross-Tech HEX-USB with `--smart-cable` and logs measuring groups to CSV. The
+  earlier "cable stays silent" blocker is **solved** — see "Smart-cable" below.
+- **Protocol stack is now a library** (`src/lib.rs`), shared by all binaries.
+- Groups 1 and 2 decoded and sane at warm idle (800 rpm, 92 °C, ~13 V, ~3 ms).
+- New tooling added this session, built and unit-tested (not yet run on the car):
+  - `group_sweep` — polls groups 1–255, writes `simos4s_groups.csv`.
+  - `kw1281_logger --faults` / `--clear-faults` — DTC read (0x07) and deliberate
+    clear (0x05).
+  - `rom_probe` — KW1281 memory-read primitive (ROM 0x03, RAM 0x01, EEPROM 0x19):
+    one probe read reports ACCEPTED / DENIED(NAK) / EMPTY, then `--len` dumps.
 
-On the live car (engine running, VCDS confirmed working on the same cable), the
-logger's 5-baud init gets **zero bytes back** from the K-line. Diagnostics added
-and tested:
+## The smart-cable solution (was the old blocker)
 
-- `init RX: 0 byte(s)` — nothing comes back, ever.
-- Tried both init polarities (`--invert-init`), both comms bauds (9600 / 10400),
-  both init parities (7O1 / 8N1). All silent.
-- VCDS drives this exact cable + car fine, so the car, the K-line, and the cable
-  are physically good.
+The clone HEX-USB has an MCU between the FTDI chip and the K-line; raw FTDI line
+toggling never reaches the wire (which is why the first logger got zero bytes).
+Fix: drive the MCU's own command protocol over USB at 115200, captured with
+USBPcap from the vendor tool on this car. Frames: host `0x53 'S'`, cable
+`0x4D 'M'`, `len/cmd/payload/xor`; cmd `0x84 [addr,1E,03]` makes the MCU do the
+5-baud init and returns the key bytes, then the cable is a transparent K-line
+pipe. Full detail in README "Smart-cable protocol". No vendor code is used; the
+cable answers from power-on with no authentication.
 
-**Conclusion: the cable is a "smart" interface.** It is a clone Ross-Tech HEX-USB
-with an onboard microcontroller between the FTDI chip and the K-line. VCDS works
-because it speaks the MCU's own command protocol over USB. Our tool toggles the
-FTDI's line directly (break-based bit-bang), but the MCU owns the K-line and
-ignores raw toggling — so the wire stays silent. Raw FTDI D2XX (break, bit-bang,
-or plain UART) **cannot** drive the K-line through this cable.
+## Tomorrow on the car (engine running) — in order
 
-Two ways forward were identified. A plain/dumb KKL 409.1 cable (~$8, FTDI wired
-straight to a K-line transceiver, no MCU) would make the existing logger work
-unchanged. This handoff is for the other path: **reverse-engineer the cable's own
-protocol** so our tool drives the MCU the way VCDS does.
+Everything here is read-only except `--clear-faults` (never run unless asked).
 
-## Hardware details
+1. **Fault read.** `kw1281_logger --smart-cable --faults` — clear the picture
+   before poking around.
+2. **Group sweep.** `group_sweep --smart-cable` → `simos4s_groups.csv`. The full
+   map of what the ECU exposes; reference for correlating against a flash dump.
+3. **ROM-probe — the decisive 60 seconds.**
+   `rom_probe --smart-cable --addr 0x0000` (one 8-byte read).
+   - **ACCEPTED** → the flash/ROM is readable over the wire with no opening and no
+     code injection. Then `rom_probe --len 65536 --out stock.bin` to back it up.
+   - **DENIED (NAK)** → reads are gated behind KW1281 Login (0x2B) / SecurityAccess.
+     The primitive exists; next build is the seed/key unlock for this ECU.
+   Also worth a quick `--kind ram` and `--kind eeprom` probe to see which spaces
+   answer.
 
-- Cable: clone **Ross-Tech HEX-USB**. Enumerates as:
-  `FT232R, VID 0x0403, PID 0xFA24, serial "RT000001", desc "Ross-Tech HEX-USB"`.
-- Driver in use: the FTDI/Ross-Tech **D2XX** ("Ross-Tech Direct USB Interface").
-- The genuine HEX-USB (PID FA24) is the original FTDI-based Ross-Tech interface; a
-  clone that full VCDS accepts must emulate the genuine MCU command protocol.
-- Car: 1996 VW Cabrio, ADY, Simos, OBD-I, single upstream lambda. KWP1281 ECU.
-- Connector: HEX-USB has a 16-pin OBD-II plug; the OBD-I car may need a 2x2->OBD-II
-  adapter to mate.
+## The two real unknowns (what the probe answers)
 
-## The plan: reverse-engineer the cable's USB protocol
+1. **Is memory-read security-gated?** `rom_probe` answers this directly: a NAK
+   means yes (build Login/SecurityAccess next); data means no (dump immediately).
+   This replaces the earlier "C167 bootstrap loader" assumption — a wire-only
+   KW1281 ROM read (title 0x03), if open, backs up the stock map with no BSL, no
+   pin-pulling, no opening the ECU.
+2. **Program-store type / permanence.** Whether "run our code" can be made
+   permanent depends on the Simos 4S store (masked ROM vs internal/external
+   flash). Per the agreed plan we are NOT chasing permanence: the per-session
+   path (inject into RAM, execute, gone at key-off) is the safe route and "go
+   back to stock" is just a power cycle. The flash **write** step is the only one
+   treated carefully: verified backup first, tested recovery path before any
+   modified write. Reading and analysing the dump is all safe desk work.
 
-### Phase 1 — Capture VCDS <-> cable USB traffic
-Goal: record exactly what VCDS sends the cable (and gets back) for a known
-operation, so the MCU command set can be decoded.
+## Environment & remote build loop
 
-- Tooling: **USBPcap + Wireshark** (free) on the machine with the cable. A software
-  serial/USB sniffer that can see FTDI bulk transfers also works.
-- Procedure: start the capture, launch VCDS, do the smallest meaningful op first —
-  connect to the engine controller (KWP1281), then read **measuring block group 1**
-  (RPM / coolant / lambda). Stop the capture. Repeat for a couple of groups so the
-  "read group N" command can be isolated by diffing.
-- Save each capture (`.pcapng`) with a note of exactly what VCDS did.
-
-### Phase 2 — Decode the MCU command protocol
-- FTDI D2XX bulk-IN transfers are prefixed by a **2-byte modem/line status** on
-  every read packet — strip those two bytes before analysis.
-- Separate OUT (host->cable) from IN (cable->host). Find:
-  - the init command (VCDS telling the cable to do the 5-baud wake to address `0x01`
-    and return the `0x55` + key bytes),
-  - the "send these bytes on K" command,
-  - the "read K" responses,
-  - framing: length/opcode/checksum, and how a measuring-block read maps onto it.
-- The KW1281 payload inside (0x55, key bytes `0x01 0x8A` typical, blocks with the
-  byte-complement handshake, title `0x29` request / `0xE7` response) is already
-  understood — see "KWP1281 reference" below. The unknown is only the MCU wrapper
-  around it.
-
-### Phase 3 — Reimplement in `kw1281_logger`
-- Keep the existing KWP1281 state machine and `0xE7` decode untouched.
-- Replace the **transport layer** only: today `slow_init` / `read_byte` /
-  `write_byte` drive the FTDI line raw. Swap them for functions that send the
-  cable's MCU commands via D2XX `write()` and parse its responses via `read()` —
-  i.e. ask the MCU to do the init and to move each byte, instead of toggling the
-  line ourselves.
-- Gate it behind a flag (e.g. `--smart-cable`) so a dumb KKL cable still uses the
-  raw path.
-
-## Environment & remote build loop (how to pick this up)
-
-- **Desktop** `DESKTOP-9II3NJ1` (LAN 10.0.0.217): has the repo working copy at
-  `C:\Users\Corgan\Desktop\JDM Cabrio Reversing Tool` with GitHub push creds.
-  Edit + commit + push from here.
-- **Laptop** `DESKTOP-UE0TFB3` (LAN 10.0.0.117): the machine at the car. Clone at
-  `C:\Users\Corgan\Desktop\JDM-Cabrio-Hacking`. Reached over the self-hosted
-  remote shell (the separate `Remote-SSH` project / `remote-shell` MCP, target
-  `ue0tfb3`). The cable + FTDI D2XX driver are installed here and `--list-ports`
-  sees the device.
-- The remote serve runs as an **elevated scheduled task** with a **minimal PATH**,
-  so always use full tool paths on the laptop:
+- **Desktop** `desktop-9ii3nj1`: repo working copy at
+  `C:\Users\Corgan\Desktop\JDM Cabrio Reversing Tool`, GitHub push creds, Rust
+  toolchain (cargo 1.100). Edit + commit + push here. Remote `origin` =
+  `github.com/Corgansm/JDM-Cabrio-Hacking`.
+- **Laptop** `desktop-ue0tfb3`: the machine at the car, reached over the
+  self-hosted `remote-shell` MCP (target `ue0tfb3`). Clone at
+  `C:\Users\Corgan\Desktop\JDM-Cabrio-Hacking`. Cable + FTDI D2XX driver live
+  here. Minimal PATH on its elevated scheduled task — use full tool paths:
   - git: `C:\PROGRA~1\Git\cmd\git.exe`
   - cargo: `C:\Users\Corgan\.cargo\bin\cargo.exe`
-- Build/run loop:
-  1. Edit `src/main.rs` on the desktop; `git commit` + `git push`.
-  2. On the laptop: `git -C <clone> pull` then
-     `cargo build --release --manifest-path <clone>\Cargo.toml`.
-  3. Run bounded (the logger loops forever when connected), e.g. `start /b` the exe,
-     `timeout /t 8`, then `taskkill /im kw1281_logger.exe /f`, read the CSV.
-- Remote-shell command gotcha: the shell intercepts a leading `cd`, so don't start
-  a command with `cd` — use absolute paths / `git -C` / `--manifest-path`.
+- Loop: edit + commit + push on desktop → on laptop `git -C <clone> pull` then
+  `cargo build --release --manifest-path <clone>\Cargo.toml` → run bounded
+  (`start /b` the exe, `timeout`, `taskkill`), read the CSV. The remote shell
+  intercepts a leading `cd`, so use absolute paths / `git -C` / `--manifest-path`.
 
-## Logger architecture (orientation for the code)
+## Code orientation
 
-- `decode(id, a, b)` — the `0xE7` value-formula table (RPM, temp, lambda, etc.).
-- `Kw1281` struct — transport + protocol:
-  - `slow_init` — 5-baud wake via FTDI break (THIS is what a smart cable ignores).
-  - `read_keybytes` — reads `0x55` + key bytes; has the raw-RX diagnostic logging.
-  - `read_block` / `write_block` — the byte-complement block handshake.
-  - `request_group` — sends `0x29 <group>`, decodes the `0xE7` reply.
-- CLI flags: `--baud`, `--address`, `--groups`, `--init-parity {odd,none}`,
-  `--echo`, `--invert-init`, `--list-ports`, `-v`.
-
-## KWP1281 reference (the payload, already handled)
-
-- 5-baud slow init with ECU address `0x01` (engine).
-- ECU replies `0x55` sync + two key bytes.
-- Every byte is acked by its bitwise complement, except the `0x03` block end.
-- A shared block counter increments on every block from either side.
-- Keep-alive with ACK blocks (title `0x09`).
-- Measuring group request: block title `0x29` + group number; reply title `0xE7`,
-  three bytes per field `[formula id][a][b]`. Formula table source:
-  gist `mnaberez/453fb349a9a46283ac4f789181b792ac`.
-
-## Open questions / unknowns
-
-- Exact MCU command framing (opcode/length/checksum) — the whole point of Phase 2.
-- Whether the clone's MCU is a faithful genuine-HEX emulation or a partial one
-  (affects how much VCDS behavior must be replicated).
-- Whether the init address/baud VCDS uses differs from our assumptions (the capture
-  will show it).
-
-## References / prior art to check
-
-- Ross-Tech interface protocol reverse-engineering threads (VAG forums, nefmoto).
-- VCDS-Lite 1.2 (the last version for dumb/clone cables) — contrast its behavior.
-- FTDI AN_232R (bit-bang) and the D2XX programmer's guide (read-packet status bytes).
-- The existing KW1281 open implementations for the payload layer.
+- `src/lib.rs` — the KW1281 stack: `Kw1281` (transport + block layer), `decode`
+  (0xE7/header formulas), `request_group`, `read_fault_codes`/`clear_fault_codes`,
+  `memory_read`/`read_rom_eeprom`/`read_ram`/`read_eeprom`, `receive_blocks`.
+- `src/main.rs` — logger CLI + fault modes.
+- `src/bin/group_sweep.rs`, `src/bin/rom_probe.rs`, `src/bin/cable_probe.rs`.
+- Block titles and the memory/fault request formats are in README "KWP1281
+  protocol notes". Formula table source: gist
+  `mnaberez/453fb349a9a46283ac4f789181b792ac`; block-title reference:
+  `gmenounos/kw1281test`.
+```

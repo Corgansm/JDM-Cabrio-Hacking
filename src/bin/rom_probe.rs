@@ -53,6 +53,12 @@ struct Args {
     /// Workshop code for --login (decimal)
     #[arg(long, default_value_t = 0)]
     wsc: u32,
+    /// Consecutive read failures to tolerate (resync + retry) before giving up
+    #[arg(long, default_value_t = 8)]
+    retries: u32,
+    /// Milliseconds to wait between reads during a dump
+    #[arg(long, default_value_t = 15)]
+    gap_ms: u64,
     /// Comms baud after init (raw transport)
     #[arg(short, long, default_value_t = 9600)]
     baud: u32,
@@ -182,61 +188,87 @@ fn main() -> Result<()> {
         Some(n) => n,
     };
 
-    // Dump: first block already read, continue from there.
+    // Dump: the probe already read the first block; continue from there.
     let file = File::create(&args.out).with_context(|| format!("create {}", args.out))?;
     let mut w = BufWriter::new(file);
 
-    let write_all = args.len.unwrap_or(0);
     let mut written: u32 = 0;
-    let take = (first.len() as u32).min(write_all);
+    let take = (first.len() as u32).min(total);
     w.write_all(&first[..take as usize])?;
     w.flush()?;
     written += take;
-
     let mut addr: u32 = start as u32 + first.len() as u32;
-    let dump_result: Result<()> = (|| {
-        while written < total {
-            if addr > 0xFFFF {
-                println!(
-                    "reached 0xFFFF (end of 16-bit window) after {} byte(s); larger stores need bank selection",
-                    written
-                );
-                break;
-            }
-            let want = (total - written).min(args.count as u32) as u8;
-            match ecu.memory_read(req_title, resp_title, addr as u16, want)? {
-                ReadOutcome::Data(b) => {
-                    if b.is_empty() {
-                        println!("empty block at 0x{:04X}; stopping", addr);
-                        break;
-                    }
-                    let take = (b.len() as u32).min(total - written);
-                    w.write_all(&b[..take as usize])?;
-                    w.flush()?;
-                    written += take;
-                    addr += b.len() as u32;
-                    if written % 256 == 0 || written == total {
-                        log::info!("dumped {}/{} byte(s) (next 0x{:04X})", written, total, addr);
-                    }
-                }
-                ReadOutcome::Denied => {
-                    println!("read denied at 0x{:04X} after {} byte(s); stopping", addr, written);
-                    break;
-                }
-                ReadOutcome::Empty => {
-                    println!("empty response at 0x{:04X} after {} byte(s); stopping", addr, written);
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
+
+    let mut fails = 0u32;
+    let mut resyncs = 0u32;
+    let mut stop_reason: Option<String> = None;
+    let mut io_err: Option<anyhow::Error> = None;
+
+    while written < total {
+        if addr > 0xFFFF {
+            stop_reason = Some(format!(
+                "reached 0xFFFF (end of 16-bit window) after {} byte(s); larger stores need bank selection",
+                written
+            ));
+            break;
         }
-        Ok(())
-    })();
+        let want = (total - written).min(args.count as u32) as u8;
+        match ecu.memory_read(req_title, resp_title, addr as u16, want) {
+            Ok(ReadOutcome::Data(b)) if !b.is_empty() => {
+                fails = 0;
+                let take = (b.len() as u32).min(total - written);
+                if let Err(e) = w.write_all(&b[..take as usize]).and_then(|_| w.flush()) {
+                    io_err = Some(anyhow::Error::from(e));
+                    break;
+                }
+                written += take;
+                addr += b.len() as u32;
+                if written % 1024 == 0 || written == total {
+                    log::info!("dumped {}/{} byte(s) (next 0x{:04X}, {} resync(s))", written, total, addr, resyncs);
+                }
+                std::thread::sleep(Duration::from_millis(args.gap_ms));
+            }
+            // Any fault mid-dump (byte-slip desync, empty, or a spurious NAK) is
+            // treated as transient: re-init the session and retry the SAME
+            // address. A fresh 5-baud init puts the block handshake back in step.
+            other => {
+                fails += 1;
+                match &other {
+                    Err(e) => log::warn!("read error at 0x{:04X}: {} (resync {}/{})", addr, e, fails, args.retries),
+                    Ok(ReadOutcome::Denied) => log::warn!("spurious NAK at 0x{:04X} (resync {}/{})", addr, fails, args.retries),
+                    Ok(_) => log::warn!("empty/short at 0x{:04X} (resync {}/{})", addr, fails, args.retries),
+                }
+                if fails > args.retries {
+                    stop_reason = Some(format!(
+                        "gave up at 0x{:04X} after {} consecutive failures ({} byte(s) saved)",
+                        addr, fails, written
+                    ));
+                    break;
+                }
+                resyncs += 1;
+                ecu.disconnect();
+                std::thread::sleep(Duration::from_millis(400));
+                if let Err(e) = ecu.connect(address, parity_odd, args.baud) {
+                    log::warn!("reconnect failed: {} (will retry)", e);
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+            }
+        }
+    }
 
     w.flush().ok();
     ecu.disconnect();
-    dump_result.context("dump failed")?;
 
-    println!("Wrote {} byte(s) to {} (0x{:04X}..0x{:04X}).", written, args.out, start, addr.min(0x10000).saturating_sub(1) as u16);
+    if let Some(e) = io_err {
+        return Err(e).context("writing dump file");
+    }
+    if let Some(r) = stop_reason {
+        println!("{}", r);
+    }
+    let last = (start as u32 + written).saturating_sub(1).min(0xFFFF);
+    println!(
+        "Wrote {} byte(s) to {} (0x{:04X}..0x{:04X}), {} resync(s).",
+        written, args.out, start, last as u16, resyncs
+    );
     Ok(())
 }

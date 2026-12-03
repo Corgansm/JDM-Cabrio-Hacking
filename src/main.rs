@@ -150,16 +150,18 @@ fn decode(id: u8, ab: u8, bb: u8) -> Measurement {
 struct Kw1281 {
     dev: Ftdi,
     echo: bool,
+    invert_init: bool,
     byte_timeout: Duration,
     counter: u8,
     key_bytes: (u8, u8),
 }
 
 impl Kw1281 {
-    fn new(dev: Ftdi, echo: bool) -> Self {
+    fn new(dev: Ftdi, echo: bool, invert_init: bool) -> Self {
         Kw1281 {
             dev,
             echo,
+            invert_init,
             byte_timeout: Duration::from_millis(600),
             counter: 0,
             key_bytes: (0, 0),
@@ -209,8 +211,11 @@ impl Kw1281 {
         self.dev.set_break_off().map_err(ft)?;
         sleep(bit_time);
         for bit in frame {
-            if bit == 0 {
-                self.dev.set_break_on().map_err(ft)?; // break = logic 0
+            // bit==0 => drive line low (start/0). --invert-init flips this for
+            // cables whose transceiver inverts TX->K.
+            let drive_low = (bit == 0) != self.invert_init;
+            if drive_low {
+                self.dev.set_break_on().map_err(ft)?;
             } else {
                 self.dev.set_break_off().map_err(ft)?;
             }
@@ -379,6 +384,9 @@ struct Args {
     /// Cable echoes TX on RX; discard it
     #[arg(long)]
     echo: bool,
+    /// Flip 5-baud init polarity (for cables that invert TX->K)
+    #[arg(long)]
+    invert_init: bool,
     /// Extra seconds between poll cycles
     #[arg(long, default_value_t = 0.0)]
     interval: f64,
@@ -437,7 +445,7 @@ fn main() -> Result<()> {
         .map_err(ft)
         .context("open FTDI device (cable connected? not held open by other software?)")?;
 
-    let mut ecu = Kw1281::new(dev, args.echo);
+    let mut ecu = Kw1281::new(dev, args.echo, args.invert_init);
     ecu.connect(address, parity_odd, args.baud)
         .context("connect failed")?;
 

@@ -24,7 +24,7 @@
 //!
 //! Target: 1996 VW Cabrio ADY / Simos (OBD-I K-line). Read-only.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,10 @@ const T_END: u8 = 0x06;
 const T_GROUP: u8 = 0x29;
 const T_E7: u8 = 0xE7;
 const T_ASCII: u8 = 0xF6;
+/// Header+body group reading: first 0x29 answered with a 0x02 header that
+/// describes each field, then each further 0x29 with a 0xF4 value block.
+const T_GROUP_HEADER: u8 = 0x02;
+const T_GROUP_BODY: u8 = 0xF4;
 
 // ---- smart-cable (HEX-USB style MCU) command layer -----------------------------
 const SMART_BAUD: u32 = 115_200;
@@ -188,6 +192,101 @@ fn decode(id: u8, ab: u8, bb: u8) -> Measurement {
     Measurement { id, value, unit, raw }
 }
 
+/// One field description from a 0x02 group header: [formula][NWb][len][table..]
+#[derive(Clone, Debug)]
+struct HeaderField {
+    formula: u8,
+    nwb: u8,
+    table: Vec<u8>,
+}
+
+fn parse_group_header(data: &[u8]) -> Result<Vec<HeaderField>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        let (formula, nwb, len) = (data[i], data[i + 1], data[i + 2] as usize);
+        i += 3;
+        if i + len > data.len() {
+            bail!("group header truncated at field {}: {:02X?}", out.len() + 1, data);
+        }
+        out.push(HeaderField { formula, nwb, table: data[i..i + len].to_vec() });
+        i += len;
+    }
+    if i != data.len() {
+        bail!("group header has {} stray byte(s): {:02X?}", data.len() - i, data);
+    }
+    Ok(out)
+}
+
+/// Piecewise-linear map through a 17-point table supplied in the header.
+fn table_map(table: &[u8], mwb: u8) -> Option<f64> {
+    if table.len() != 17 {
+        return None;
+    }
+    let seg = (mwb as usize / 16).min(15);
+    let lo = table[seg] as f64;
+    let hi = table[seg + 1] as f64;
+    Some(lo + (hi - lo) * ((mwb as usize % 16) as f64) / 16.0)
+}
+
+/// Decode one field of a header+body reading. Formulas below 0x80 use the
+/// same math as 0xE7 readings (decode(id, NWb, MWb)).
+fn decode_header_field(h: &HeaderField, mwb: u8) -> Measurement {
+    let nw = h.nwb as f64;
+    let mw = mwb as f64;
+    let raw = format!("f=0x{:02X} nw={} mw={}", h.formula, h.nwb, mwb);
+    if h.formula < 0x80 {
+        let mut m = decode(h.formula, h.nwb, mwb);
+        m.raw = raw;
+        return m;
+    }
+    let num = |v: f64, unit: &'static str| (Val::Num(v), unit);
+    let (value, unit): (Val, &'static str) = match h.formula {
+        0x80 => num(mw * nw, "rpm"),
+        0x81 => num(mw * nw / 256.0, "%"),
+        0x82 => num(mw * nw / 2560.0, "A"),
+        0x83 => num(mw * nw * 0.5 - 30.0, "deg"),
+        0x84 => num(mw * nw * 0.5, "deg"),
+        0x85 => num(mw * nw / 256.0, "V"),
+        0x86 => num(mw * nw, "km/h"),
+        0x87 => num(mw * nw, ""),
+        0x88 => (Val::Text(format!("{:08b}", mwb & h.nwb)), ""),
+        0x89 => num(mw * nw * 0.01, "ms"),
+        0x8A => num(mw * nw * 0.001, "V"),
+        0x8B => match table_map(&h.table, mwb) {
+            Some(v) => num(v * nw, "rpm"),
+            None => (Val::None, ""),
+        },
+        0x8C => match table_map(&h.table, mwb) {
+            Some(v) => num(v - nw, "degC"),
+            None => (Val::None, ""),
+        },
+        0x8D => {
+            let words: Vec<&[u8]> = h.table.split(|&c| c == 0x03).collect();
+            match words.get(mwb as usize) {
+                Some(w) => (Val::Text(String::from_utf8_lossy(w).trim().to_string()), ""),
+                None => (Val::None, ""),
+            }
+        }
+        0x8E => (Val::Text(format!("{}{}", h.nwb as char, mwb as char)), ""),
+        0x8F => num((mw - 128.0) * nw * 0.01, "deg"),
+        0x90 => num(mw * nw * 0.01, "l/h"),
+        0x91 => num(mw * nw * 0.01, ""),
+        0x92 => num(1.0 + (mw - 128.0) * nw * 0.0001, ""),
+        0x93 => match table_map(&h.table, mwb) {
+            Some(v) => num(v - nw, "%"),
+            None => (Val::None, ""),
+        },
+        0x94 => num((mw - 128.0) * nw * 0.25, "rpm"),
+        0x95 => num((mw - 100.0) * nw * 0.1, "degC"),
+        0x96 => num((256.0 * mw + nw) / 180.0, "g/s"),
+        0x97 => num((mw - 128.0) * nw * 0.01, "kW"),
+        0x98 => num(nw * mw * 0.025, "mg/h"),
+        _ => (Val::None, ""),
+    };
+    Measurement { id: h.formula, value, unit, raw }
+}
+
 // ---- protocol ---------------------------------------------------------------
 struct Kw1281 {
     dev: Ftdi,
@@ -197,6 +296,8 @@ struct Kw1281 {
     byte_timeout: Duration,
     counter: u8,
     key_bytes: (u8, u8),
+    /// Cached 0x02 group headers (header+body ECUs such as Simos 4S).
+    headers: HashMap<u8, Vec<HeaderField>>,
     /// Host-side receive buffer. Reads only ever ask the driver for bytes the
     /// queue reports as present: tiny timed FT_Reads through the Ross-Tech
     /// driver were seen to report a byte without filling the buffer.
@@ -214,6 +315,7 @@ impl Kw1281 {
             byte_timeout: Duration::from_millis(600),
             counter: 0,
             key_bytes: (0, 0),
+            headers: HashMap::new(),
             rx: VecDeque::new(),
         }
     }
@@ -584,20 +686,56 @@ impl Kw1281 {
     }
 
     fn request_group(&mut self, group: u8) -> Result<Vec<Measurement>> {
-        self.write_block(T_GROUP, &[group])?;
-        let (title, data) = self.read_block()?;
-        if title != T_E7 {
-            log::debug!("group {} -> title 0x{:02X} (not 0xE7)", group, title);
-            return Ok(vec![]);
+        // A header+body ECU answers with a 0x02 header whenever the group
+        // changes; ask again (bounded) until the 0xF4 values arrive.
+        for _ in 0..3 {
+            self.write_block(T_GROUP, &[group])?;
+            let (title, data) = self.read_block()?;
+            match title {
+                T_E7 => {
+                    let n = data.len() - data.len() % 3;
+                    let mut fields = Vec::new();
+                    let mut i = 0;
+                    while i < n {
+                        fields.push(decode(data[i], data[i + 1], data[i + 2]));
+                        i += 3;
+                    }
+                    return Ok(fields);
+                }
+                T_GROUP_HEADER => {
+                    let hdr = parse_group_header(&data)?;
+                    log::debug!("group {} header: {:?}", group, hdr);
+                    self.headers.insert(group, hdr);
+                }
+                T_GROUP_BODY => {
+                    let hdr = match self.headers.get(&group) {
+                        Some(h) => h.clone(),
+                        None => {
+                            log::debug!("group {}: 0xF4 without a cached header, re-requesting", group);
+                            continue;
+                        }
+                    };
+                    if hdr.len() != data.len() {
+                        log::warn!(
+                            "group {}: header has {} fields but body has {} values",
+                            group,
+                            hdr.len(),
+                            data.len()
+                        );
+                    }
+                    return Ok(hdr
+                        .iter()
+                        .zip(data.iter())
+                        .map(|(h, &mw)| decode_header_field(h, mw))
+                        .collect());
+                }
+                other => {
+                    log::debug!("group {} -> title 0x{:02X} {:02X?}", group, other, data);
+                    return Ok(vec![]);
+                }
+            }
         }
-        let n = data.len() - data.len() % 3;
-        let mut fields = Vec::new();
-        let mut i = 0;
-        while i < n {
-            fields.push(decode(data[i], data[i + 1], data[i + 2]));
-            i += 3;
-        }
-        Ok(fields)
+        bail!("group {}: no value block after 3 requests", group)
     }
 
     fn disconnect(&mut self) {
@@ -750,4 +888,54 @@ fn main() -> Result<()> {
 
     ecu.disconnect();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn num(m: &Measurement) -> f64 {
+        match m.value {
+            Val::Num(x) => x,
+            _ => panic!("not numeric: {}", m.display()),
+        }
+    }
+
+    #[test]
+    fn smart_frames_match_capture() {
+        assert_eq!(smart_frame(0x02, &[]), vec![0x53, 0x04, 0x02, 0x55]);
+        assert_eq!(smart_frame(0x08, &[]), vec![0x53, 0x04, 0x08, 0x5F]);
+        assert_eq!(
+            smart_frame(0x84, &[0x01, 0x1E, 0x03]),
+            vec![0x53, 0x07, 0x84, 0x01, 0x1E, 0x03, 0xCC]
+        );
+        // cable reply checksum covers header..payload
+        let r = [0x4D, 0x0A, 0x84, 0x41, 0x25, 0x00, 0x00, 0x01, 0x8A];
+        assert_eq!(xor_all(&r), 0x2C);
+    }
+
+    /// Simos 4S (037906025A) group 1: header read live by the logger, body
+    /// taken from the vendor-tool USB capture of the same car at idle.
+    #[test]
+    fn simos_group1_header_body() {
+        let header = [
+            0x80, 0x20, 0x00, 0x8C, 0x28, 0x11, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70,
+            0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0xFF, 0x85, 0x05, 0x00, 0x88, 0xFF,
+            0x00,
+        ];
+        let hdr = parse_group_header(&header).unwrap();
+        assert_eq!(hdr.len(), 4);
+        let body = [0x19, 0x84, 0x13, 0x82];
+        let m: Vec<Measurement> = hdr.iter().zip(body).map(|(h, b)| decode_header_field(h, b)).collect();
+        assert_eq!(num(&m[0]), 800.0); // rpm
+        assert!((num(&m[1]) - 92.0).abs() < 1e-9); // coolant degC
+        assert!((num(&m[2]) - 95.0 / 256.0).abs() < 1e-9); // O2 sensor V
+        assert_eq!(m[3].display(), "10000010"); // switch bits
+    }
+
+    #[test]
+    fn header_rejects_truncation() {
+        assert!(parse_group_header(&[0x8C, 0x28, 0x11, 0x00]).is_err());
+        assert!(parse_group_header(&[0x80, 0x20, 0x00, 0x01]).is_err());
+    }
 }

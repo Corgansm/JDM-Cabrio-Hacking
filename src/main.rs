@@ -1,8 +1,21 @@
 //! kw1281_logger - KWP1281 (VAG KW1281) measuring-block logger.
 //!
 //! Talks to an FTDI-based K-line interface over the D2XX driver (no COM port
-//! required - works with clone HEX-USB / Ross-Tech Direct USB interfaces):
-//!   - 5-baud slow init (bit-banged via the FTDI break line)
+//! required). Two transports:
+//!   - raw (default): dumb KKL cable; 5-baud init bit-banged via the FTDI break
+//!   - --smart-cable: HEX-USB-style interface with an onboard MCU. Host link is
+//!     115200 8N1, DTR/RTS low. Command frames are
+//!       host  -> cable: 0x53 'S', len, cmd, payload.., xor
+//!       cable -> host : 0x4D 'M', len, cmd, payload.., xor
+//!     (len counts the whole frame, xor covers every byte before it).
+//!     cmd 0x84 [addr, 0x1E, 0x03] makes the MCU do the 5-baud init and the
+//!     key-byte handshake itself; it answers [baud_lo, baud_hi, 0, 0, kb1, kb2]
+//!     and then becomes a transparent K-line pipe that echoes host bytes. A
+//!     ~1 ms USB break returns it to command mode; cmd 0x08 is acked with 0xFE.
+//!     Learned from a USB capture of the cable on our own car; no vendor code.
+//!
+//! Protocol layer (shared):
+//!   - 5-baud slow init (raw transport: bit-banged via the FTDI break line)
 //!   - key-byte exchange + complement handshake
 //!   - keep-alive ACK blocks
 //!   - cyclic measuring-group polling (block title 0x29 -> 0xE7)
@@ -24,6 +37,34 @@ const T_END: u8 = 0x06;
 const T_GROUP: u8 = 0x29;
 const T_E7: u8 = 0xE7;
 const T_ASCII: u8 = 0xF6;
+
+// ---- smart-cable (HEX-USB style MCU) command layer -----------------------------
+const SMART_BAUD: u32 = 115_200;
+const SM_HOST: u8 = 0x53; // 'S'
+const SM_CABLE: u8 = 0x4D; // 'M'
+const SM_VERSION: u8 = 0x02;
+const SM_IDLE: u8 = 0x08;
+const SM_KW1281_INIT: u8 = 0x84;
+const SM_ACK: u8 = 0xFE;
+const SM_ERR: u8 = 0xFF;
+/// Second/third init parameters exactly as observed on the wire.
+const SM_INIT_P1: u8 = 0x1E;
+const SM_INIT_P2: u8 = 0x03;
+
+fn xor_all(b: &[u8]) -> u8 {
+    b.iter().fold(0u8, |a, &x| a ^ x)
+}
+
+/// Build a host->cable command frame.
+fn smart_frame(cmd: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(payload.len() + 4);
+    f.push(SM_HOST);
+    f.push((payload.len() + 4) as u8);
+    f.push(cmd);
+    f.extend_from_slice(payload);
+    f.push(xor_all(&f));
+    f
+}
 
 fn ft(e: FtStatus) -> anyhow::Error {
     anyhow!("ftdi error: {:?}", e)
@@ -151,20 +192,152 @@ struct Kw1281 {
     dev: Ftdi,
     echo: bool,
     invert_init: bool,
+    smart: bool,
     byte_timeout: Duration,
     counter: u8,
     key_bytes: (u8, u8),
 }
 
 impl Kw1281 {
-    fn new(dev: Ftdi, echo: bool, invert_init: bool) -> Self {
+    fn new(dev: Ftdi, echo: bool, invert_init: bool, smart: bool) -> Self {
         Kw1281 {
             dev,
-            echo,
+            // the smart cable always echoes host bytes in pass-through mode
+            echo: echo || smart,
             invert_init,
+            smart,
             byte_timeout: Duration::from_millis(600),
             counter: 0,
             key_bytes: (0, 0),
+        }
+    }
+
+    // ---- smart-cable transport ------------------------------------------------
+    fn smart_open(&mut self) -> Result<()> {
+        self.dev.reset().map_err(ft)?;
+        self.dev.set_baud_rate(SMART_BAUD).map_err(ft)?;
+        self.dev
+            .set_data_characteristics(BitsPerWord::Bits8, StopBits::Bits1, Parity::No)
+            .map_err(ft)?;
+        self.dev.set_flow_control_none().map_err(ft)?;
+        if self.dev.set_latency_timer(Duration::from_millis(1)).is_err() {
+            self.dev.set_latency_timer(Duration::from_millis(2)).map_err(ft)?;
+        }
+        self.dev.clear_dtr().map_err(ft)?;
+        self.dev.clear_rts().map_err(ft)?;
+        // A previous run killed mid-session leaves the MCU in pass-through;
+        // a short break always returns it to command mode.
+        self.dev.set_break_on().map_err(ft)?;
+        sleep(Duration::from_millis(2));
+        self.dev.set_break_off().map_err(ft)?;
+        sleep(Duration::from_millis(20));
+        self.dev.purge_all().map_err(ft)?;
+        Ok(())
+    }
+
+    /// Read one cable->host frame within `wait`. Returns (cmd, payload).
+    fn smart_read_frame(&mut self, wait: Duration) -> Result<(u8, Vec<u8>)> {
+        self.set_read_timeout(Duration::from_millis(50))?;
+        let deadline = Instant::now() + wait;
+        let mut skipped: Vec<u8> = Vec::new();
+        let mut one = [0u8; 1];
+        // sync on the 'M' header
+        loop {
+            if Instant::now() >= deadline {
+                bail!("smart cable: no reply frame (skipped {:02X?})", skipped);
+            }
+            if self.dev.read(&mut one).map_err(ft)? == 1 {
+                if one[0] == SM_CABLE {
+                    break;
+                }
+                skipped.push(one[0]);
+            }
+        }
+        let mut frame = vec![SM_CABLE];
+        while frame.len() < 2 || frame.len() < frame[1] as usize {
+            if Instant::now() >= deadline {
+                bail!("smart cable: truncated frame {:02X?}", frame);
+            }
+            if self.dev.read(&mut one).map_err(ft)? == 1 {
+                frame.push(one[0]);
+                if frame.len() == 2 && frame[1] < 4 {
+                    bail!("smart cable: bad frame length {:02X?}", frame);
+                }
+            }
+        }
+        if !skipped.is_empty() {
+            log::debug!("smart: skipped before frame {:02X?}", skipped);
+        }
+        let (body, ck) = frame.split_at(frame.len() - 1);
+        if xor_all(body) != ck[0] {
+            bail!("smart cable: checksum mismatch in {:02X?}", frame);
+        }
+        log::debug!("smart <- {:02X?}", frame);
+        Ok((frame[2], frame[3..frame.len() - 1].to_vec()))
+    }
+
+    fn smart_command(&mut self, cmd: u8, payload: &[u8], wait: Duration) -> Result<(u8, Vec<u8>)> {
+        let f = smart_frame(cmd, payload);
+        log::debug!("smart -> {:02X?}", f);
+        let n = self.dev.write(&f).map_err(ft)?;
+        if n != f.len() {
+            bail!("smart cable: short write ({} of {})", n, f.len());
+        }
+        self.smart_read_frame(wait)
+    }
+
+    /// Ask the cable MCU for its version (cheap link check).
+    fn smart_version(&mut self) -> Result<Vec<u8>> {
+        let (cmd, data) = self.smart_command(SM_VERSION, &[], Duration::from_millis(500))?;
+        if cmd != SM_VERSION {
+            bail!("smart cable: version query answered with cmd 0x{:02X} {:02X?}", cmd, data);
+        }
+        Ok(data)
+    }
+
+    /// MCU-driven 5-baud init + key-byte exchange; leaves the cable in
+    /// transparent pass-through mode.
+    fn smart_init(&mut self, address: u8) -> Result<()> {
+        match self.smart_version() {
+            Ok(v) => log::info!("smart cable: firmware reply {:02X?}", v),
+            Err(e) => bail!("smart cable not answering on the command channel: {}", e),
+        }
+        log::info!("smart cable: KW1281 init to 0x{:02X}", address);
+        let (cmd, data) = self.smart_command(
+            SM_KW1281_INIT,
+            &[address, SM_INIT_P1, SM_INIT_P2],
+            Duration::from_secs(6),
+        )?;
+        match cmd {
+            SM_KW1281_INIT if data.len() >= 6 => {
+                let baud = u16::from_le_bytes([data[0], data[1]]);
+                self.key_bytes = (data[4], data[5]);
+                log::info!(
+                    "smart cable: ECU at ~{} baud, key bytes 0x{:02X} 0x{:02X}",
+                    baud,
+                    data[4],
+                    data[5]
+                );
+                Ok(())
+            }
+            SM_ERR => bail!(
+                "smart cable refused init: error {:02X?} (needs host authentication first, or ECU silent)",
+                data
+            ),
+            _ => bail!("smart cable: unexpected init reply cmd 0x{:02X} {:02X?}", cmd, data),
+        }
+    }
+
+    /// Leave pass-through (USB break pulse) and park the cable in idle.
+    fn smart_close(&mut self) {
+        let _ = self.dev.set_break_on();
+        sleep(Duration::from_millis(2));
+        let _ = self.dev.set_break_off();
+        let _ = self.dev.purge_rx();
+        match self.smart_command(SM_IDLE, &[], Duration::from_millis(500)) {
+            Ok((SM_ACK, _)) => log::debug!("smart cable: back in command mode"),
+            Ok((c, d)) => log::debug!("smart cable: idle reply 0x{:02X} {:02X?}", c, d),
+            Err(e) => log::debug!("smart cable: idle not acknowledged: {}", e),
         }
     }
 
@@ -190,7 +363,10 @@ impl Kw1281 {
             bail!("short write ({} of 1)", n);
         }
         if self.echo {
-            let _ = self.read_byte()?; // discard cable TX echo
+            let e = self.read_byte()?; // discard cable TX echo
+            if e != byte {
+                log::debug!("echo mismatch: sent 0x{:02X} echoed 0x{:02X}", byte, e);
+            }
         }
         Ok(())
     }
@@ -323,7 +499,13 @@ impl Kw1281 {
     }
 
     fn connect(&mut self, address: u8, parity_odd: bool, baud: u32) -> Result<()> {
-        self.read_keybytes(address, parity_odd, baud)?;
+        if self.smart {
+            self.smart_open()?;
+            self.smart_init(address)?;
+            self.set_read_timeout(self.byte_timeout)?;
+        } else {
+            self.read_keybytes(address, parity_odd, baud)?;
+        }
         loop {
             let (title, data) = self.read_block()?;
             if title == T_ASCII {
@@ -359,6 +541,9 @@ impl Kw1281 {
 
     fn disconnect(&mut self) {
         let _ = self.write_block(T_END, &[]);
+        if self.smart {
+            self.smart_close();
+        }
     }
 }
 
@@ -387,6 +572,10 @@ struct Args {
     /// Flip 5-baud init polarity (for cables that invert TX->K)
     #[arg(long)]
     invert_init: bool,
+    /// Cable has an onboard MCU (clone HEX-USB): drive it with its command
+    /// protocol at 115200 instead of bit-banging the K-line
+    #[arg(long)]
+    smart_cable: bool,
     /// Extra seconds between poll cycles
     #[arg(long, default_value_t = 0.0)]
     interval: f64,
@@ -445,7 +634,7 @@ fn main() -> Result<()> {
         .map_err(ft)
         .context("open FTDI device (cable connected? not held open by other software?)")?;
 
-    let mut ecu = Kw1281::new(dev, args.echo, args.invert_init);
+    let mut ecu = Kw1281::new(dev, args.echo, args.invert_init, args.smart_cable);
     ecu.connect(address, parity_odd, args.baud)
         .context("connect failed")?;
 

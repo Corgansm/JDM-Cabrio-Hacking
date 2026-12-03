@@ -41,6 +41,8 @@ pub const T_READ_ROM: u8 = 0x03; // ROM / EPROM / EEPROM read
 pub const T_FAULTS_DELETE: u8 = 0x05;
 pub const T_FAULTS_READ: u8 = 0x07;
 pub const T_READ_EEPROM: u8 = 0x19; // serial EEPROM read
+pub const T_LOGIN: u8 = 0x2B; // login / unlock request
+pub const T_READ_IDENT: u8 = 0x00; // controller identification request
 
 // Response titles (ECU -> host)
 pub const T_E7: u8 = 0xE7;
@@ -413,6 +415,8 @@ pub struct Kw1281 {
     key_bytes: (u8, u8),
     /// Cached 0x02 group headers (header+body ECUs such as Simos 4S).
     headers: HashMap<u8, Vec<HeaderField>>,
+    /// ASCII identification lines the ECU volunteered during connect.
+    idents: Vec<String>,
     /// Host-side receive buffer. Reads only ever ask the driver for bytes the
     /// queue reports as present: tiny timed FT_Reads through the Ross-Tech
     /// driver were seen to report a byte without filling the buffer.
@@ -431,8 +435,15 @@ impl Kw1281 {
             counter: 0,
             key_bytes: (0, 0),
             headers: HashMap::new(),
+            idents: Vec::new(),
             rx: VecDeque::new(),
         }
+    }
+
+    /// ASCII identification lines the ECU volunteered during connect
+    /// (part number, component, coding, workshop code).
+    pub fn idents(&self) -> &[String] {
+        &self.idents
     }
 
     /// Key bytes learned during init (0 until connected).
@@ -793,7 +804,11 @@ impl Kw1281 {
             let (title, data) = self.read_block()?;
             if title == T_ASCII {
                 if let Ok(s) = std::str::from_utf8(&data) {
-                    log::info!("ECU: {}", s.trim());
+                    let s = s.trim().to_string();
+                    log::info!("ECU: {}", s);
+                    if !s.is_empty() {
+                        self.idents.push(s);
+                    }
                 }
             }
             if title == T_ACK {
@@ -915,6 +930,28 @@ impl Kw1281 {
         faults
     }
 
+    /// Build the 5-byte Login (0x2B) payload: 2-byte login code + 3-byte
+    /// workshop code, both big-endian.
+    pub fn login_payload(code: u16, workshop: u32) -> [u8; 5] {
+        [
+            (code >> 8) as u8,
+            (code & 0xFF) as u8,
+            (workshop >> 16) as u8,
+            (workshop >> 8) as u8,
+            workshop as u8,
+        ]
+    }
+
+    /// Send a KW1281 Login block (title 0x2B) to raise access before a gated
+    /// memory read. Returns true if the ECU accepted it (no NAK). Many VAG
+    /// ECUs gate ROM/EEPROM reads behind this; the login code is ECU-specific
+    /// (and the workshop code often does not matter for a read login).
+    pub fn login(&mut self, code: u16, workshop: u32) -> Result<bool> {
+        self.write_block(T_LOGIN, &Self::login_payload(code, workshop))?;
+        let blocks = self.receive_blocks()?;
+        Ok(!blocks.iter().any(|(t, _)| *t == T_NAK))
+    }
+
     /// Read `count` bytes from program store via ROM/EPROM/EEPROM read
     /// (request title 0x03, response 0xFD). A NAK means the ECU gated the
     /// read behind security access.
@@ -1032,6 +1069,18 @@ mod tests {
         assert_eq!(fc.describe(), "04400 - 36-00");
         // padding sentinel is filtered
         assert!(FaultCode { dtc: 0xFFFF, status: 0x88 }.is_padding());
+    }
+
+    #[test]
+    fn login_block_payload() {
+        // code 0x1234, workshop 0x0A0B0C -> big-endian 2 + 3 bytes
+        assert_eq!(Kw1281::login_payload(0x1234, 0x0A0B0C), [0x12, 0x34, 0x0A, 0x0B, 0x0C]);
+        assert_eq!(Kw1281::login_payload(0, 0), [0, 0, 0, 0, 0]);
+        // "DELCO" radio-login derivation from the reference: code = O*256+C
+        let s = b"DELCO";
+        let code = (s[4] as u16) * 256 + (s[3] as u16);
+        assert_eq!(code, 0x4F43);
+        assert_eq!(Kw1281::login_payload(code, 0)[0..2], [0x4F, 0x43]);
     }
 
     #[test]

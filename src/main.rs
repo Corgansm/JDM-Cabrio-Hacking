@@ -47,6 +47,10 @@ struct Args {
     /// Extra seconds between poll cycles
     #[arg(long, default_value_t = 0.0)]
     interval: f64,
+    /// Print the controller identification the ECU volunteers (part number,
+    /// coding, workshop code) and exit
+    #[arg(long)]
+    ident: bool,
     /// Read stored fault codes (DTCs) and exit (no logging loop)
     #[arg(long)]
     faults: bool,
@@ -96,6 +100,23 @@ fn main() -> Result<()> {
     let mut ecu = Kw1281::new(dev, args.echo, args.invert_init, args.smart_cable);
     ecu.connect(address, parity_odd, args.baud)
         .context("connect failed")?;
+
+    // Identification mode short-circuits the logging loop.
+    if args.ident {
+        let (kb1, kb2) = ecu.key_bytes();
+        let idents: Vec<String> = ecu.idents().to_vec();
+        ecu.disconnect();
+        println!("ECU address 0x{:02X}, key bytes 0x{:02X} 0x{:02X}", address, kb1, kb2);
+        if idents.is_empty() {
+            println!("No identification lines volunteered (try -v to see the raw handshake).");
+        } else {
+            println!("Controller identification ({} line(s)):", idents.len());
+            for s in &idents {
+                println!("  {}", s);
+            }
+        }
+        return Ok(());
+    }
 
     // Fault-code modes short-circuit the logging loop.
     if args.clear_faults {

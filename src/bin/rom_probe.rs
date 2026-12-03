@@ -47,6 +47,12 @@ struct Args {
     /// Output file for a dump (binary)
     #[arg(short, long, default_value = "rom_dump.bin")]
     out: String,
+    /// Send a KW1281 Login (0x2B) to unlock gated reads before probing (hex ok)
+    #[arg(long)]
+    login: Option<String>,
+    /// Workshop code for --login (decimal)
+    #[arg(long, default_value_t = 0)]
+    wsc: u32,
     /// Comms baud after init (raw transport)
     #[arg(short, long, default_value_t = 9600)]
     baud: u32,
@@ -123,6 +129,21 @@ fn main() -> Result<()> {
     ecu.connect(address, parity_odd, args.baud)
         .context("connect failed")?;
 
+    if let Some(code_s) = &args.login {
+        let code = parse_u16(code_s).context("bad --login")?;
+        println!("Sending Login 0x{:04X} (workshop {}) ...", code, args.wsc);
+        match ecu.login(code, args.wsc) {
+            Ok(true) => println!("Login accepted."),
+            Ok(false) => {
+                println!("Login REJECTED (NAK): wrong code. The read will probably stay denied.")
+            }
+            Err(e) => {
+                ecu.disconnect();
+                return Err(e).context("login failed (session may have dropped)");
+            }
+        }
+    }
+
     println!("Probing {} at 0x{:04X}, {} byte(s)...", kind_desc, start, args.count);
     let probe = ecu.memory_read(req_title, resp_title, start, args.count);
 
@@ -133,9 +154,11 @@ fn main() -> Result<()> {
             b
         }
         Ok(ReadOutcome::Denied) => {
-            println!("DENIED (NAK) - this read is gated behind security access.");
-            println!("Next step: implement KW1281 Login (0x2B) / SecurityAccess seed-key for this ECU,");
-            println!("then retry. The read primitive itself exists; it just wants an unlock first.");
+            println!("DENIED (NAK) - this read is gated behind access control.");
+            println!("Retry with a Login: rom_probe --login <code> [--wsc <n>] ...");
+            println!("The read primitive exists; it just wants an unlock first. If the login");
+            println!("code is unknown, the workshop/coding from `kw1281_logger --ident` is the");
+            println!("first clue; a login scan is the fallback.");
             ecu.disconnect();
             return Ok(());
         }

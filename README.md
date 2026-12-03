@@ -88,6 +88,18 @@ The CSV flushes every cycle, so Ctrl+C stops it with no data loss. With `--smart
 a run stopped with Ctrl+C leaves the cable in pass-through; the next run resets it
 automatically.
 
+## Usage — identification
+
+Print the controller identification the ECU volunteers at connect (part number,
+component, software coding, workshop code) and exit:
+
+```
+cargo run --release -- --smart-cable --ident
+```
+
+The coding/workshop shown here is also the first clue for a read Login (see
+`rom_probe` below).
+
 ## Usage — fault codes
 
 Read stored DTCs (request block `0x07`, `0xFC` responses) and exit:
@@ -149,6 +161,17 @@ cargo run --release --bin rom_probe -- --smart-cable --addr 0x0000 --len 65536 -
 pass covers a 64 KiB window; a larger flash needs bank/segment selection (ECU-specific,
 to be worked out from the map).
 
+If the probe comes back **DENIED (NAK)**, the read is gated behind a KW1281 Login
+(block `0x2B` = 2-byte login code + 3-byte workshop code). Unlock and retry in one go:
+
+```
+cargo run --release --bin rom_probe -- --smart-cable --login 0x1234 --wsc 0 --addr 0x0000
+```
+
+The login code is ECU-specific and not yet known for this Simos 4S. The coding/workshop
+from `--ident` is the first clue; a login scan is the fallback. A read login usually does
+not need a correct workshop code (`--wsc` defaults to 0).
+
 ## Options (logger)
 
 | Flag | Default | Purpose |
@@ -158,6 +181,7 @@ to be worked out from the map).
 | `-a, --address` | `0x01` | ECU address for slow init (`0x01` = engine) |
 | `-g, --groups` | `1,2,3` | comma list or range of measuring groups |
 | `-o, --out` | `kw1281_log.csv` | CSV output path |
+| `--ident` | — | print controller identification (part number, coding, workshop) and exit |
 | `--faults` | — | read stored fault codes and exit |
 | `--clear-faults` | — | clear stored fault codes (deliberate ECU write) and exit |
 | `--init-parity` | `odd` | slow-init byte format (`odd` = 7O1, `none` = 8N1), raw transport |
@@ -261,8 +285,8 @@ Results are appended to `cable_probe.log`.
 - [x] Group 1–255 sweep: map every measuring block the ECU exposes (`group_sweep`)
 - [x] Fault code read (`0x07`) and deliberate clear (`0x05`)
 - [x] Memory-read primitive (`rom_probe`): ROM/EPROM/EEPROM (`0x03`), RAM (`0x01`), EEPROM (`0x19`)
-- [ ] Flash dump — confirm whether `rom_probe` reads are open or security-gated on the car;
-      if gated, implement Login (`0x2B`) / SecurityAccess seed-key
+- [x] KW1281 Login (`0x2B`) unlock wired into `rom_probe` (`--login/--wsc`); `--ident` for coding/workshop
+- [ ] Flash dump — on the car: probe reads (open → dump; NAK → find the login code, then dump)
 - [ ] Map identification (locate fuel/timing tables in the dump)
 - [ ] ESP32 control box integration
 ```

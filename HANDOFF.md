@@ -42,23 +42,27 @@ cable answers from power-on with no authentication.
 
 Everything here is read-only except `--clear-faults` (never run unless asked).
 
-1. **Fault read.** `kw1281_logger --smart-cable --faults` — clear the picture
-   before poking around.
+1. **Identify + faults.** `kw1281_logger --smart-cable --ident` (part number,
+   coding, workshop code — the coding/workshop feeds a read Login), then
+   `kw1281_logger --smart-cable --faults` to clear the picture before poking around.
 2. **Group sweep.** `group_sweep --smart-cable` → `simos4s_groups.csv`. The full
    map of what the ECU exposes; reference for correlating against a flash dump.
 3. **ROM-probe — the decisive 60 seconds.**
    `rom_probe --smart-cable --addr 0x0000` (one 8-byte read).
    - **ACCEPTED** → the flash/ROM is readable over the wire with no opening and no
      code injection. Then `rom_probe --len 65536 --out stock.bin` to back it up.
-   - **DENIED (NAK)** → reads are gated behind KW1281 Login (0x2B) / SecurityAccess.
-     The primitive exists; next build is the seed/key unlock for this ECU.
+   - **DENIED (NAK)** → reads are gated behind a KW1281 Login (0x2B). The unlock is
+     already wired in: `rom_probe --smart-cable --login <code> [--wsc <n>]`. The login
+     code is the only unknown — use the `--ident` coding/workshop as the first clue;
+     a login scan is the fallback if a single code does not take.
    Also worth a quick `--kind ram` and `--kind eeprom` probe to see which spaces
    answer.
 
 ## The two real unknowns (what the probe answers)
 
 1. **Is memory-read security-gated?** `rom_probe` answers this directly: a NAK
-   means yes (build Login/SecurityAccess next); data means no (dump immediately).
+   means yes (try `--login`; the unlock mechanism is built, only the code is
+   unknown); data means no (dump immediately).
    This replaces the earlier "C167 bootstrap loader" assumption — a wire-only
    KW1281 ROM read (title 0x03), if open, backs up the stock map with no BSL, no
    pin-pulling, no opening the ECU.

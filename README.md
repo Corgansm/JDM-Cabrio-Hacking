@@ -4,34 +4,30 @@ Reverse-engineering and diagnostics tooling for a **1996 VW Cabrio (ADY / Simos,
 talking to the factory ECU over a cheap KKL / VAG 409.1 K-line cable.
 
 This is a personal project on an owned vehicle: reading live engine data and mapping
-the ECU for custom tuning.
+the ECU for custom tuning. Written in Rust.
 
-## Contents
+## Build
 
-| File | What it does |
-|------|--------------|
-| `kw1281_logger.py` | KWP1281 (KW1281) measuring-block logger — slow-init, handshake, group polling, decoded units, CSV out |
-| `portid.py` | Lists serial ports and identifies the USB-serial chip behind an OBD cable |
-
-## Requirements
+Requires a Rust toolchain ([rustup](https://rustup.rs)).
 
 ```
-pip install pyserial
+cargo build --release
 ```
+
+The binary lands at `target/release/kw1281_logger` (`.exe` on Windows).
 
 ## Usage
 
 Find the cable's COM port:
 
 ```
-python portid.py
+cargo run --release -- --list-ports
 ```
 
 Log live engine data (key on, engine running is fine):
 
 ```
-python kw1281_logger.py --list-ports
-python kw1281_logger.py -p COM3 -g 1,2,3 -v
+cargo run --release -- -p COM3 -g 1,2,3 -v
 ```
 
 Groups on the ADY/Simos worth polling:
@@ -41,6 +37,21 @@ Groups on the ADY/Simos worth polling:
 - **3** — RPM, injection / EGR data
 
 Output is written to `kw1281_log.csv` (timestamp, group, field, id, value, unit, raw).
+The CSV flushes every cycle, so Ctrl+C stops it with no data loss.
+
+## Options
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| `-p, --port` | — | serial port (e.g. `COM3`) |
+| `-b, --baud` | `9600` | comms baud after init |
+| `-a, --address` | `0x01` | ECU address for slow init (`0x01` = engine) |
+| `-g, --groups` | `1,2,3` | comma list of measuring groups |
+| `-o, --out` | `kw1281_log.csv` | CSV output path |
+| `--init-parity` | `odd` | slow-init byte format (`odd` = 7O1, `none` = 8N1) |
+| `--echo` | off | discard TX echo if the cable loops it back |
+| `--interval` | `0` | extra seconds between poll cycles |
+| `-v, --verbose` | off | debug logging |
 
 ## Tuning the connection
 

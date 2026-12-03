@@ -1,10 +1,6 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
-env/
+# Rust
+/target/
+**/*.rs.bk
 
 # Logs / captures
 *.csv
